@@ -34,7 +34,12 @@ describe( "uacsubscription.js", function() {
         if( "from" === hdr.toLowerCase() ) return { uri: from }
       },
       get: ( hdr ) => {
-        if( "proxy-authorization" === hdr.toLowerCase() ) return authorization
+        switch( hdr.toLowerCase() ) {
+        case "proxy-authorization": return authorization
+        /* an empty NOTIFY that keeps the subscription */
+        case "subscription-state": return "active;expires=3600"
+        case "content-length": return "0"
+        }
       },
       has: ( hdr ) => {
         switch( hdr.toLowerCase() ) {
@@ -44,6 +49,29 @@ describe( "uacsubscription.js", function() {
         }
       }
     }
+  }
+
+  /**
+   * Credentials 1000@biloxi.com would send for a NOTIFY, with a correct digest.
+   * @param { object } auth - whose challenge they answer
+   * @param { string } nc - e.g. "00000001"
+   */
+  function signed( auth, nc ) {
+    const uri = "sip:1000@10.0.0.6:5060"
+    const digest = auth.calcauthhash( "1000", "zanzibar", "biloxi.com", uri, "NOTIFY", "0a4f113b", nc )
+    return `Digest username="1000", realm="biloxi.com", nonce="${auth._nonce}", uri="${uri}", ` +
+      `qop=auth, algorithm=MD5, nc=${nc}, cnonce="0a4f113b", response="${digest}", opaque="${auth._opaque}"`
+  }
+
+  /**
+   * Expect one 407 that carries the subscription's nonce now.
+   * @param { object } res
+   * @param { object } sub
+   */
+  function expectchallenged( res, sub ) {
+    expect( res.sent ).to.have.lengthOf( 1 )
+    expect( res.sent[ 0 ].code ).to.equal( 407 )
+    expect( res.sent[ 0 ].msg.headers[ "Proxy-Authenticate" ] ).to.include( `nonce="${sub._auth._nonce}"` )
   }
 
   /**
@@ -142,17 +170,18 @@ describe( "uacsubscription.js", function() {
         "uri=\"sip:1000@10.0.0.6:5060\", qop=auth, algorithm=MD5, nc=00000001, cnonce=\"0a4f113b\", " +
         "response=\"00\", opaque=\"0ld0ld\""
 
-      it( "are challenged with our nonce and the subscription kept", async function() {
+      it( "are challenged with a new nonce and the subscription kept (SIP-322)", async function() {
         const { sub, reg, dialog, handlers } = await subscribe( "biloxi.com" )
+        const ournonce = sub._auth._nonce
 
         const res = newres()
         await handlers.notify( notify( "sip:1000@biloxi.com", authorization ), res )
 
-        expect( res.sent ).to.have.lengthOf( 1 )
-        expect( res.sent[ 0 ].code ).to.equal( 407 )
+        expectchallenged( res, sub )
+        expect( sub._auth._nonce ).to.not.equal( ournonce )
+        expect( sub._auth._nonce ).to.not.equal( "0ld0ld" )
         expect( store.has( reg ) ).to.be.true
         expect( dialog.destroyed ).to.be.false
-        expect( sub._auth._nonce ).to.not.equal( "0ld0ld" )
       } )
 
       it( "are checked against the registrar's challenge when it knows them", async function() {
@@ -212,6 +241,78 @@ describe( "uacsubscription.js", function() {
         expect( store.has( reg ) ).to.be.false
         expect( dialog.destroyed ).to.be.true
       } )
+    } )
+  } )
+
+  describe( "a NOTIFY with no credentials, once others were accepted (SIP-322)", function() {
+
+    /* Credentials that answer no challenge of ours are challenged with a new
+      nonce, as uassubscription does: a phone may count nc from 1 again. */
+
+    /**
+     * A subscription whose phone has answered our challenge, and sent two
+     * NOTIFYs with it.
+     * @param { object } [ options ] - added to the subscription's options
+     */
+    async function answered( options ) {
+      const subscribed = await subscribe( "biloxi.com", options )
+      const { sub, handlers } = subscribed
+
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com" ), res )
+      expectchallenged( res, sub )
+
+      for( const nc of [ "00000001", "00000002" ] ) {
+        res = newres()
+        await handlers.notify( notify( "sip:1000@biloxi.com", signed( sub._auth, nc ) ), res )
+        expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      }
+      return subscribed
+    }
+
+    it( "is challenged with a new nonce, and the answer counting nc from 1 is accepted", async function() {
+      const { sub, reg, dialog, handlers } = await answered()
+      const usednonce = sub._auth._nonce
+
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com" ), res )
+
+      expectchallenged( res, sub )
+      expect( sub._auth._nonce ).to.not.equal( usednonce )
+
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", signed( sub._auth, "00000001" ) ), res )
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( store.has( reg ) ).to.be.true
+      expect( dialog.destroyed ).to.be.false
+    } )
+
+    it( "is challenged by us, and the registrar's challenge left as it was, once its credentials were accepted", async function() {
+      /* the registrar challenges a REGISTER with 401 */
+      const regauth = sipauth.create( false )
+      regauth._realm = "biloxi.com"
+      const registrar = { getauth: () => regauth }
+      const { sub, handlers } = await subscribe( "biloxi.com", { registrar } )
+
+      /* a NOTIFY that answers the registrar's challenge */
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", signed( regauth, "00000001" ) ), res )
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( sub._auth ).to.equal( regauth )
+
+      const regnonce = regauth._nonce
+      const regheader = regauth._header
+      regauth._realm = "registrar.example"
+
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com" ), res )
+
+      expectchallenged( res, sub )
+      expect( sub._auth ).to.not.equal( regauth )
+      expect( regauth._nonce ).to.equal( regnonce )
+      expect( regauth._header ).to.equal( regheader )
+      expect( regauth._realm ).to.equal( "registrar.example" )
     } )
   } )
 
