@@ -191,4 +191,28 @@ PUBLIC "-//IETF//DTD RFCxxxx XPIDF 1.0//EN" "xpidf.dtd">
     expect( ourgenerated.status ).to.equal( "open" )
     expect( ourgenerated.note ).to.equal( "Talk 077660000111" )
   } )
+
+  describe( "a document it cannot read gives false rather than throwing (SIP-323)", function() {
+
+    let consoleerror
+    beforeEach( () => {
+      consoleerror = console.error
+      console.error = () => {}
+    } )
+    afterEach( () => {
+      console.error = consoleerror
+    } )
+
+    it( "pidf+xml with neither a note nor a person", function() {
+      const xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+        "<presence xmlns=\"urn:ietf:params:xml:ns:pidf\" entity=\"sip:1000@biloxi.com\">" +
+        "<tuple id=\"t1\"><status><basic>open</basic></status></tuple></presence>"
+      expect( presence.parsepidfxml( "application/pidf+xml", xml ) ).to.be.false
+    } )
+
+    it( "xpidf+xml with no atom", function() {
+      const xml = "<?xml version=\"1.0\"?><presence><presentity uri=\"sip:1000@biloxi.com\" /></presence>"
+      expect( presence.parsepidfxml( "application/xpidf+xml", xml ) ).to.be.false
+    } )
+  } )
 } )

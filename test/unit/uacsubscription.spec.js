@@ -1,6 +1,8 @@
 
+const events = require( "events" )
 const expect = require( "chai" ).expect
 const sipauth = require( "@babblevoice/babble-drachtio-auth" )
+const Presence = require( "../../index.js" )
 const subscription = require( "../../lib/uacsubscription.js" )
 const store = require( "../../lib/uacstore.js" )
 
@@ -24,21 +26,29 @@ describe( "uacsubscription.js", function() {
   }
 
   /**
+   * With no content, an empty NOTIFY that keeps the subscription.
    * @param { string } from - the From URI
    * @param { string } [ authorization ] - a Proxy-Authorization header
+   * @param { object } [ content ]
+   * @param { string } [ content.type ] - Content-Type
+   * @param { string } [ content.body ]
+   * @param { string | null } [ content.substate ] - Subscription-State, null for none
    */
-  function notify( from, authorization ) {
+  function notify( from, authorization, { type, body = "", substate = "active;expires=3600" } = {} ) {
     return {
       msg: { uri: "sip:1000@10.0.0.6:5060", method: "NOTIFY" },
+      body,
+      source_address: "10.0.0.6",
+      source_port: 5060,
       getParsedHeader: ( hdr ) => {
         if( "from" === hdr.toLowerCase() ) return { uri: from }
       },
       get: ( hdr ) => {
         switch( hdr.toLowerCase() ) {
         case "proxy-authorization": return authorization
-        /* an empty NOTIFY that keeps the subscription */
-        case "subscription-state": return "active;expires=3600"
-        case "content-length": return "0"
+        case "subscription-state": return substate ?? undefined
+        case "content-type": return type
+        case "content-length": return String( Buffer.byteLength( body ) )
         }
       },
       has: ( hdr ) => {
@@ -75,10 +85,33 @@ describe( "uacsubscription.js", function() {
   }
 
   /**
-   * @param { string } realm
-   * @param { object } [ options ] - added to the subscription's options
+   * Collect, until stop(), the promises nobody catches and what is logged
+   * with console.error.
    */
-  async function subscribe( realm, options = {} ) {
+  function watchfailures() {
+    const unhandled = []
+    const logged = []
+    const onunhandled = ( reason ) => unhandled.push( reason )
+    const consoleerror = console.error
+    process.on( "unhandledRejection", onunhandled )
+    console.error = ( ...args ) => logged.push( args )
+
+    return {
+      unhandled,
+      logged,
+      /* a promise nobody catches is reported once the microtasks have run */
+      stop: async () => {
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        console.error = consoleerror
+        process.off( "unhandledRejection", onunhandled )
+      }
+    }
+  }
+
+  /**
+   * The SUBSCRIBE dialog we make with a phone, and the handlers we hang off it.
+   */
+  function newdialog() {
     const handlers = {}
     /* like drachtio-srf's Dialog: destroy( cb ) calls back, destroy() returns a promise */
     const dialog = {
@@ -94,13 +127,29 @@ describe( "uacsubscription.js", function() {
         return dialog.failure ? Promise.reject( dialog.failure ) : Promise.resolve()
       }
     }
+    return { dialog, handlers }
+  }
 
-    const reg = {
+  /**
+   * A registration from 1000, as the registrar has it.
+   * @param { string } realm
+   */
+  function newreg( realm ) {
+    return {
       uuid: "6b8f5c5e-sip305",
       contacts: [ "sip:1000@10.0.0.6:5060" ],
       auth: { username: "1000", realm },
       expiresin: 3600
     }
+  }
+
+  /**
+   * @param { string } realm
+   * @param { object } [ options ] - added to the subscription's options
+   */
+  async function subscribe( realm, options = {} ) {
+    const { dialog, handlers } = newdialog()
+    const reg = newreg( realm )
 
     const sub = subscription.create( reg, {
       proxy: true,
@@ -318,30 +367,6 @@ describe( "uacsubscription.js", function() {
 
   describe( "ending the dialog (SIP-322)", function() {
 
-    /**
-     * Collect, until stop(), the promises nobody catches and what is logged
-     * with console.error.
-     */
-    function watchfailures() {
-      const unhandled = []
-      const logged = []
-      const onunhandled = ( reason ) => unhandled.push( reason )
-      const consoleerror = console.error
-      process.on( "unhandledRejection", onunhandled )
-      console.error = ( ...args ) => logged.push( args )
-
-      return {
-        unhandled,
-        logged,
-        /* a promise nobody catches is reported once the microtasks have run */
-        stop: async () => {
-          await new Promise( ( resolve ) => setImmediate( resolve ) )
-          console.error = consoleerror
-          process.off( "unhandledRejection", onunhandled )
-        }
-      }
-    }
-
     it( "a NOTIFY from a user we cannot find leaves no promise unhandled, and logs a failure", async function() {
       const { dialog, handlers } = await subscribe( "biloxi.com", { userlookup: async () => undefined } )
       dialog.failure = new Error( "no answer to the NOTIFY" )
@@ -361,6 +386,197 @@ describe( "uacsubscription.js", function() {
       expect( dialog.destroyed ).to.be.true
       expect( failures.unhandled ).to.be.empty
       expect( failures.logged ).to.deep.equal( [ [ "Failed to end SUBSCRIBE dialog", dialog.failure ] ] )
+    } )
+  } )
+
+  /* The phone retransmits a NOTIFY until it has a final response, and may end
+    the subscription if none comes: every NOTIFY gets exactly one. */
+
+  const pidf = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+    "<presence xmlns=\"urn:ietf:params:xml:ns:pidf\" entity=\"sip:1000@biloxi.com\">" +
+    "<tuple id=\"t1\"><status><basic>open</basic></status><note>Online</note></tuple>" +
+    "</presence>"
+
+  /**
+   * Collect the presence.status.in events em sends.
+   * @param { object } em
+   */
+  function statusin( em ) {
+    const got = []
+    em.on( "presence.status.in", ( s ) => got.push( s ) )
+    return got
+  }
+
+  /**
+   * Send the subscription's first NOTIFY, which we challenge, then one that
+   * answers the challenge.
+   * @param { object } sub
+   * @param { object } handlers
+   * @param { object } [ content ] - for the answer, as notify() takes it
+   * @returns { Promise< object > } - the res the answer was sent
+   */
+  async function challengeandanswer( sub, handlers, content ) {
+    let res = newres()
+    await handlers.notify( notify( "sip:1000@biloxi.com" ), res )
+    expectchallenged( res, sub )
+
+    res = newres()
+    await handlers.notify( notify( "sip:1000@biloxi.com", signed( sub._auth, "00000001" ), content ), res )
+    return res
+  }
+
+  describe( "a NOTIFY that passes auth (SIP-323)", function() {
+
+    it( "with a body gets 200, and its presence goes out", async function() {
+      const em = new events.EventEmitter()
+      const got = statusin( em )
+      const { sub, handlers } = await subscribe( "biloxi.com", { em } )
+
+      const res = await challengeandanswer( sub, handlers, { type: "application/pidf+xml", body: pidf } )
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( got ).to.deep.equal( [ {
+        "status": "open",
+        "note": "Online",
+        "dnd": false,
+        "onthephone": false,
+        "entity": "1000@biloxi.com",
+        "source": {
+          "event": "NOTIFY",
+          "address": "10.0.0.6",
+          "port": 5060,
+          "related": "sip:1000@10.0.0.6:5060"
+        }
+      } ] )
+    } )
+
+    it( "with a body we cannot read gets 400, and no presence goes out", async function() {
+      const em = new events.EventEmitter()
+      const got = statusin( em )
+      const { sub, handlers } = await subscribe( "biloxi.com", { em } )
+
+      /* XML, but with neither a note nor a person the parser could read */
+      const unreadable = pidf.replace( "<note>Online</note>", "" )
+
+      const failures = watchfailures()
+      let res
+      try {
+        res = await challengeandanswer( sub, handlers, { type: "application/pidf+xml", body: unreadable } )
+      } finally {
+        await failures.stop()
+      }
+
+      expect( res.sent ).to.deep.equal( [ { code: 400, msg: "Bad request - or at least we don't understand it" } ] )
+      expect( got ).to.be.empty
+      expect( failures.unhandled ).to.be.empty
+      expect( failures.logged ).to.have.lengthOf( 1 )
+      expect( failures.logged[ 0 ][ 0 ] ).to.equal( "Cannot read presence document" )
+    } )
+
+    it( "with no Subscription-State gets 400", async function() {
+      const { sub, handlers } = await subscribe( "biloxi.com" )
+
+      const res = await challengeandanswer( sub, handlers, { substate: null } )
+
+      expect( res.sent ).to.deep.equal( [ { code: 400, msg: "Wrong subscription state" } ] )
+    } )
+
+    it( "keeps its 200 when a presence listener throws", async function() {
+      const em = new events.EventEmitter()
+      const failure = new Error( "a listener failed" )
+      em.on( "presence.status.in", () => { throw failure } )
+      const { sub, handlers } = await subscribe( "biloxi.com", { em } )
+
+      const failures = watchfailures()
+      let res
+      try {
+        res = await challengeandanswer( sub, handlers, { type: "application/pidf+xml", body: pidf } )
+      } finally {
+        await failures.stop()
+      }
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( failures.unhandled ).to.be.empty
+      expect( failures.logged ).to.deep.equal( [ [ "Failed to handle NOTIFY from client", failure ] ] )
+    } )
+
+    it( "gets 500 when the user lookup fails, and the subscription is kept", async function() {
+      const failure = new Error( "lookup failed" )
+      const { sub, reg, dialog, handlers } = await subscribe( "biloxi.com", {
+        userlookup: async () => { throw failure }
+      } )
+
+      const failures = watchfailures()
+      let res
+      try {
+        res = await challengeandanswer( sub, handlers )
+      } finally {
+        await failures.stop()
+      }
+
+      expect( res.sent ).to.deep.equal( [ { code: 500, msg: undefined } ] )
+      expect( failures.unhandled ).to.be.empty
+      expect( failures.logged ).to.deep.equal( [ [ "Failed to handle NOTIFY from client", failure ] ] )
+      expect( store.has( reg ) ).to.be.true
+      expect( dialog.destroyed ).to.be.false
+    } )
+  } )
+
+  describe( "a NOTIFY from a user we cannot find (SIP-323)", function() {
+
+    it( "gets 403, and the subscription leaves the store and its dialog ends", async function() {
+      const { sub, reg, dialog, handlers } = await subscribe( "biloxi.com", { userlookup: async () => undefined } )
+
+      const res = await challengeandanswer( sub, handlers )
+
+      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "User error" } ] )
+      expect( store.has( reg ) ).to.be.false
+      expect( dialog.destroyed ).to.be.true
+    } )
+  } )
+
+  describe( "with subscribeonregister on (SIP-323)", function() {
+
+    it( "a phone that registers is subscribed to, and its NOTIFY runs from challenge to 200", async function() {
+      const { dialog, handlers } = newdialog()
+      const subscribes = []
+      const em = new events.EventEmitter()
+      const got = statusin( em )
+
+      new Presence( {
+        srf: {
+          use: () => {},
+          createUAC: async ( uri, opts ) => {
+            subscribes.push( { uri, opts } )
+            return dialog
+          }
+        },
+        em,
+        proxy: true,
+        subscribeonregister: true,
+        userlookup: async ( username, realm ) => ( { username, realm, secret: "zanzibar" } )
+      } )
+
+      /* as the registrar sends it */
+      const reg = { ...newreg( "biloxi.com" ), allow: [ "INVITE", "SUBSCRIBE", "NOTIFY" ], initial: true }
+      em.emit( "register", reg )
+
+      /* the dialog is made asynchronously */
+      await new Promise( ( resolve ) => setImmediate( resolve ) )
+
+      expect( subscribes ).to.have.lengthOf( 1 )
+      expect( subscribes[ 0 ].uri ).to.equal( "sip:1000@10.0.0.6:5060" )
+      expect( subscribes[ 0 ].opts.method ).to.equal( "SUBSCRIBE" )
+      const sub = store.get( reg )
+      expect( sub ).to.be.an.instanceOf( subscription )
+
+      const res = await challengeandanswer( sub, handlers, { type: "application/pidf+xml", body: pidf } )
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( got ).to.have.lengthOf( 1 )
+      expect( got[ 0 ].entity ).to.equal( "1000@biloxi.com" )
+      expect( got[ 0 ].status ).to.equal( "open" )
+      expect( store.has( reg ) ).to.be.true
     } )
   } )
 } )
