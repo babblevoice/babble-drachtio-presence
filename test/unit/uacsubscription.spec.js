@@ -455,8 +455,9 @@ describe( "uacsubscription.js", function() {
       const got = statusin( em )
       const { sub, handlers } = await subscribe( "biloxi.com", { em } )
 
-      /* XML, but with neither a note nor a person the parser could read */
-      const unreadable = pidf.replace( "<note>Online</note>", "" )
+      /* XML, but with no tuple to read a status from */
+      const unreadable = pidf.replace( /<tuple .*<\/tuple>/, "" )
+      expect( unreadable ).to.not.include( "tuple" )
 
       const failures = watchfailures()
       let res
@@ -471,6 +472,21 @@ describe( "uacsubscription.js", function() {
       expect( failures.unhandled ).to.be.empty
       expect( failures.logged ).to.have.lengthOf( 1 )
       expect( failures.logged[ 0 ][ 0 ] ).to.equal( "Cannot read presence document" )
+    } )
+
+    it( "with a body that has no note gets 200, and its presence goes out with an empty note", async function() {
+      const em = new events.EventEmitter()
+      const got = statusin( em )
+      const { sub, handlers } = await subscribe( "biloxi.com", { em } )
+
+      /* a note is optional (RFC 3863) */
+      const nonote = pidf.replace( "<note>Online</note>", "" )
+
+      const res = await challengeandanswer( sub, handlers, { type: "application/pidf+xml", body: nonote } )
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( got ).to.have.lengthOf( 1 )
+      expect( got[ 0 ] ).to.include( { "status": "open", "note": "", "dnd": false, "onthephone": false } )
     } )
 
     it( "with no Subscription-State gets 400", async function() {
@@ -532,6 +548,42 @@ describe( "uacsubscription.js", function() {
       expect( res.sent ).to.deep.equal( [ { code: 403, msg: "User error" } ] )
       expect( store.has( reg ) ).to.be.false
       expect( dialog.destroyed ).to.be.true
+    } )
+  } )
+
+  describe( "a NOTIFY that ends the subscription (SIP-323)", function() {
+
+    /* drachtio-srf ends the dialog after it whatever we answer: a challenge
+      would be answered by a NOTIFY that finds no dialog */
+
+    it( "gets 200 without a challenge, the subscription leaves the store, and its body is not read", async function() {
+      const em = new events.EventEmitter()
+      const got = statusin( em )
+      const { reg, dialog, handlers } = await subscribe( "biloxi.com", { em } )
+
+      const res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", undefined, {
+        type: "application/pidf+xml",
+        body: pidf,
+        substate: "terminated;reason=noresource"
+      } ), res )
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( store.has( reg ) ).to.be.false
+      expect( got ).to.be.empty
+      /* the phone ended it: nothing for us to send */
+      expect( dialog.destroyed ).to.be.false
+    } )
+
+    it( "gets 200 once the subscription has been running", async function() {
+      const { sub, reg, handlers } = await subscribe( "biloxi.com", { em: new events.EventEmitter() } )
+      expect( ( await challengeandanswer( sub, handlers ) ).sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+
+      const res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", undefined, { substate: "terminated;reason=timeout" } ), res )
+
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( store.has( reg ) ).to.be.false
     } )
   } )
 
