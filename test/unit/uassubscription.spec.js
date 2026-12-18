@@ -511,4 +511,258 @@ opaque="${a._opaque}"`
     expect( code ).to.equal( 406 )
 
   } )
+
+  describe( "a From with no realm (SIP-305)", function() {
+
+    /*
+      A phone set up with SIP domain "biloxi" rather than "biloxi.com". Auth
+      cannot challenge it, so the phone gets 403 (from auth 1.3.2, or from us
+      with an older auth) and the subscription does not wait for an answer
+      that will not come.
+    */
+    const username = "bob"
+    const password = "zanzibar"
+    const realm = "biloxi.com"
+    const uri = "sip:bob@biloxi.com"
+
+    /* like a drachtio-srf res */
+    function newres() {
+      return {
+        sent: [],
+        get finalResponseSent() {
+          return this.sent.some( ( s ) => 200 <= s.code )
+        },
+        send( code, msg ) {
+          this.sent.push( { code, msg } )
+        }
+      }
+    }
+
+    /**
+     * @param { object } state - from: the From URI; authorization: the header, if any
+     */
+    function newreq( state ) {
+      return {
+        uri: state.requri || uri,
+        msg: { uri: state.requri || uri, method: "SUBSCRIBE" },
+        source_address: "10.0.0.6",
+        source_port: 5060,
+        getParsedHeader: ( hdr ) => {
+          switch( hdr.toLowerCase() ) {
+          case "contact": return [ { params: {} } ]
+          case "from": return { uri: state.from }
+          }
+        },
+        get: ( hdr ) => {
+          switch( hdr.toLowerCase() ) {
+          case "expires": return "90"
+          case "authorization": return state.authorization
+          case "accept": return "application/simple-message-summary"
+          case "contact": return ""
+          case "call-id": return "sip305"
+          }
+        },
+        has: ( hdr ) => {
+          switch( hdr.toLowerCase() ) {
+          case "authorization": return !!state.authorization
+          case "expires": return true
+          case "contact": return true
+          case "call-id": return true
+          case "accept": return true
+          case "from": return true
+          default: return false
+          }
+        }
+      }
+    }
+
+    /* An answer to the challenge with its nonce and opaque: what makes it
+      stale is the nonce having been used too often, not the digest. */
+    function answer( auth, nc ) {
+      return `Digest username="${username}", realm="${realm}", nonce="${auth._nonce}", uri="${uri}", ` +
+        `qop=auth, algorithm=MD5, nc=${nc}, cnonce="0a4f113b", response="00", opaque="${auth._opaque}"`
+    }
+
+    function newoptions( dialog ) {
+      return {
+        userlookup: async ( username, realm ) => ( { username, secret: password, realm } ),
+        proxy: false,
+        authtimeout: 60000,
+        srf: { createUAS: async () => dialog },
+        em: { emit: () => {} }
+      }
+    }
+
+    it( "a new SUBSCRIBE gets 403 at once and is not kept", function() {
+      const res = newres()
+      const oursub = subscription.create( newreq( { from: "sip:bob@biloxi" } ), res, newoptions() )
+
+      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+      expect( oursub._timers.subauth ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+
+    it( "a stale nonce answered from a From with no realm ends the subscription", async function() {
+      const state = { from: uri }
+      const req = newreq( state )
+      let res = newres()
+      const oursub = subscription.create( req, res, newoptions() )
+
+      expect( res.sent[ 0 ].code ).to.equal( 401 )
+      expect( oursub._timers.subauth ).to.not.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+
+      state.authorization = answer( oursub._auth, "00000001" )
+      state.from = "sip:bob@biloxi"
+      oursub._auth._maxcnonces = -1
+
+      res = newres()
+      expect( await oursub._update( req, res ) ).to.be.false
+
+      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+      expect( oursub._timers.subauth ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+
+    it( "a stale nonce on a re-SUBSCRIBE from a From with no realm ends the dialog", async function() {
+      const handlers = {}
+      let dialogdestroyed = false
+      const dialog = {
+        connected: true,
+        on: ( event, fn ) => { handlers[ event ] = fn },
+        destroy: () => { dialogdestroyed = true }
+      }
+
+      /* subscribe and auth properly */
+      const a = sipauth.create()
+      const state = { from: uri }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), newoptions( dialog ) )
+      oursub._auth._nonce = a._nonce
+      oursub._auth._opaque = a._opaque
+      const digest = a.calcauthhash( username, password, realm, uri, "SUBSCRIBE", "0a4f113b", "00000001" )
+      state.authorization = answer( a, "00000001" ).replace( "response=\"00\"", `response="${digest}"` )
+
+      expect( await oursub._update( req, newres() ) ).to.be.true
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+      expect( handlers.subscribe ).to.be.a( "function" )
+
+      /* then refresh it in the dialog, stale, from a From with no realm */
+      const refresh = newreq( { from: "sip:bob@biloxi", authorization: answer( oursub._auth, "00000002" ) } )
+      oursub._auth._maxcnonces = -1
+      const res = newres()
+      handlers.subscribe( refresh, res )
+
+      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+      expect( oursub._timers.subauth ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+      expect( dialogdestroyed ).to.be.true
+    } )
+
+    it( "a stale re-SUBSCRIBE answered in time keeps the subscription", async function() {
+      const handlers = {}
+      let dialogdestroyed = false
+      const dialog = {
+        connected: true,
+        on: ( event, fn ) => { handlers[ event ] = fn },
+        destroy: () => { dialogdestroyed = true }
+      }
+
+      /* subscribe and auth properly */
+      const a = sipauth.create()
+      const state = { from: uri }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), newoptions( dialog ) )
+      oursub._auth._nonce = a._nonce
+      oursub._auth._opaque = a._opaque
+      let digest = a.calcauthhash( username, password, realm, uri, "SUBSCRIBE", "0a4f113b", "00000001" )
+      state.authorization = answer( a, "00000001" ).replace( "response=\"00\"", `response="${digest}"` )
+      expect( await oursub._update( req, newres() ) ).to.be.true
+
+      /* the refresh is stale, so it is challenged again */
+      const refresh = { from: uri, authorization: answer( oursub._auth, "00000002" ) }
+      oursub._auth._maxcnonces = -1
+      let res = newres()
+      handlers.subscribe( newreq( refresh ), res )
+      expect( res.sent ).to.have.lengthOf( 1 )
+      expect( res.sent[ 0 ].code ).to.equal( 401 )
+      expect( oursub._timers.subauth ).to.not.be.undefined
+
+      /* and the phone answers the new nonce in time */
+      oursub._auth._maxcnonces = 50
+      digest = oursub._auth.calcauthhash( username, password, realm, uri, "SUBSCRIBE", "0a4f113b", "00000001" )
+      refresh.authorization = answer( oursub._auth, "00000001" ).replace( "response=\"00\"", `response="${digest}"` )
+      res = newres()
+      handlers.subscribe( newreq( refresh ), res )
+
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( oursub._timers.subauth ).to.be.undefined
+      expect( dialogdestroyed ).to.be.false
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+      oursub.destroy()
+    } )
+
+    describe( "whatever auth sends", function() {
+
+      /* auth 1.3.2 sends 400 or 403 itself when it cannot challenge, older
+        versions send nothing: either way the phone gets one final response */
+      const requestauth = sipauth.prototype.requestauth
+      afterEach( () => {
+        sipauth.prototype.requestauth = requestauth
+      } )
+
+      it( "403 from us when auth sent nothing", function() {
+        sipauth.prototype.requestauth = () => false
+        const res = newres()
+        const oursub = subscription.create( newreq( { from: "sip:bob@biloxi" } ), res, newoptions() )
+
+        expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Unknown domain" } ] )
+        expect( oursub._timers.subauth ).to.be.undefined
+        expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+      } )
+
+      it( "nothing more from us when auth sent its own", function() {
+        sipauth.prototype.requestauth = ( req, res ) => {
+          res.send( 400 )
+          return false
+        }
+        const res = newres()
+        const oursub = subscription.create( newreq( { from: "sip:bob@biloxi" } ), res, newoptions() )
+
+        expect( res.sent ).to.deep.equal( [ { code: 400, msg: undefined } ] )
+        expect( oursub._timers.subauth ).to.be.undefined
+        expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+      } )
+    } )
+
+    it( "a mixed-case domain is subscribed to under its lower-case name", async function() {
+      /* the phone authenticates in realm "biloxi.com" (auth 1.3.2 lower-cases
+        a mixed-case From too) and subscribes to sip:bob@Biloxi.COM */
+      const a = sipauth.create()
+      const state = { from: uri, requri: "sip:bob@Biloxi.COM" }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), newoptions( { on: () => {}, destroy: () => {} } ) )
+      oursub._auth._nonce = a._nonce
+      oursub._auth._opaque = a._opaque
+      const digest = a.calcauthhash( username, password, realm, uri, "SUBSCRIBE", "0a4f113b", "00000001" )
+      state.authorization = answer( a, "00000001" ).replace( "response=\"00\"", `response="${digest}"` )
+
+      const res = newres()
+      expect( await oursub._update( req, res ) ).to.be.true
+      expect( res.sent.map( ( s ) => s.code ) ).to.not.include( 403 )
+      expect( store.get( "bob@biloxi.com" ).size ).to.equal( 1 )
+      oursub.destroy()
+    } )
+
+    it( "a From with a realm is still challenged and kept", function() {
+      const res = newres()
+      const oursub = subscription.create( newreq( { from: "sip:bob@Biloxi.com" } ), res, newoptions() )
+
+      expect( res.sent ).to.have.lengthOf( 1 )
+      expect( res.sent[ 0 ].code ).to.equal( 401 )
+      expect( oursub._timers.subauth ).to.not.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+      oursub.destroy()
+    } )
+  } )
 } )
