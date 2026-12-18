@@ -192,6 +192,63 @@ PUBLIC "-//IETF//DTD RFCxxxx XPIDF 1.0//EN" "xpidf.dtd">
     expect( ourgenerated.note ).to.equal( "Talk 077660000111" )
   } )
 
+  describe( "a note is read whatever form it takes, and none is \"\" (SIP-323)", function() {
+
+    /**
+     * A pidf+xml document with one tuple.
+     * @param { "open" | "closed" } basic
+     * @param { string } inner - what follows the status in the tuple
+     * @param { string } [ after ] - what follows the tuple
+     */
+    function pidf( basic, inner, after = "" ) {
+      return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+        "<presence xmlns=\"urn:ietf:params:xml:ns:pidf\" " +
+        "xmlns:dm=\"urn:ietf:params:xml:ns:pidf:data-model\" " +
+        "xmlns:rpid=\"urn:ietf:params:xml:ns:pidf:rpid\" entity=\"sip:1000@biloxi.com\">" +
+        `<tuple id="t1"><status><basic>${basic}</basic></status>${inner}</tuple>${after}</presence>`
+    }
+
+    it( "no note and no person", function() {
+      expect( presence.parsepidfxml( "application/pidf+xml", pidf( "open", "" ) ) ).to.deep.equal( {
+        "status": "open",
+        "note": "",
+        "dnd": false,
+        "onthephone": false
+      } )
+    } )
+
+    it( "a note with xml:lang, as RFC 3863 writes them", function() {
+      expect( presence.parsepidfxml( "application/pidf+xml", pidf( "open", "<note xml:lang=\"en\">Busy</note>" ) ) ).to.deep.equal( {
+        "status": "open",
+        "note": "Busy",
+        "dnd": true,
+        "onthephone": false
+      } )
+    } )
+
+    it( "a note in each of two languages gives the first", function() {
+      const xml = pidf( "open", "<note xml:lang=\"en\">On the phone</note><note xml:lang=\"fr\">Au téléphone</note>" )
+      const s = presence.parsepidfxml( "application/pidf+xml", xml )
+      expect( s.note ).to.equal( "On the phone" )
+      expect( s.onthephone ).to.be.true
+    } )
+
+    it( "a note that looks like a number is still text", function() {
+      expect( presence.parsepidfxml( "application/pidf+xml", pidf( "closed", "<note>1234</note>" ) ).note ).to.equal( "1234" )
+    } )
+
+    it( "a person, and a note with xml:lang in the tuple", function() {
+      const xml = pidf( "open", "<note xml:lang=\"en\">Lunch</note>",
+        "<dm:person id=\"p1\"><rpid:activities><rpid:busy/></rpid:activities></dm:person>" )
+      expect( presence.parsepidfxml( "application/pidf+xml", xml ) ).to.deep.equal( {
+        "status": "closed",
+        "note": "Lunch",
+        "dnd": true,
+        "onthephone": false
+      } )
+    } )
+  } )
+
   describe( "a document it cannot read gives false rather than throwing (SIP-323)", function() {
 
     let consoleerror
@@ -203,10 +260,9 @@ PUBLIC "-//IETF//DTD RFCxxxx XPIDF 1.0//EN" "xpidf.dtd">
       console.error = consoleerror
     } )
 
-    it( "pidf+xml with neither a note nor a person", function() {
+    it( "pidf+xml with no tuple", function() {
       const xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
-        "<presence xmlns=\"urn:ietf:params:xml:ns:pidf\" entity=\"sip:1000@biloxi.com\">" +
-        "<tuple id=\"t1\"><status><basic>open</basic></status></tuple></presence>"
+        "<presence xmlns=\"urn:ietf:params:xml:ns:pidf\" entity=\"sip:1000@biloxi.com\"></presence>"
       expect( presence.parsepidfxml( "application/pidf+xml", xml ) ).to.be.false
     } )
 
