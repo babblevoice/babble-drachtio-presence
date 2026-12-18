@@ -24,16 +24,19 @@ describe( "subscription.spec.js", function() {
       get finalResponseSent() {
         return this.sent.some( ( s ) => 200 <= s.code )
       },
-      send( code, msg ) {
-        this.sent.push( { code, msg } )
+      /* opts, such as headers after a reason phrase, kept only when given */
+      send( code, msg, opts ) {
+        this.sent.push( undefined === opts ? { code, msg } : { code, msg, opts } )
       }
     }
   }
 
   /**
-   * @param { object } state - from: the From URI; authorization: the header, if any
+   * @param { object } state - from: the From URI; authorization: the header,
+   * if any; expires: the Expires header, "90" if not given, null for none
    */
   function newreq( state ) {
+    const expires = undefined === state.expires ? "90" : state.expires
     return {
       uri: state.requri || uri,
       msg: { uri: state.requri || uri, method: "SUBSCRIBE" },
@@ -47,7 +50,7 @@ describe( "subscription.spec.js", function() {
       },
       get: ( hdr ) => {
         switch( hdr.toLowerCase() ) {
-        case "expires": return "90"
+        case "expires": return expires ?? undefined
         case "authorization": return state.authorization
         case "accept": return "application/simple-message-summary"
         case "contact": return ""
@@ -57,7 +60,7 @@ describe( "subscription.spec.js", function() {
       has: ( hdr ) => {
         switch( hdr.toLowerCase() ) {
         case "authorization": return !!state.authorization
-        case "expires": return true
+        case "expires": return null !== expires
         case "contact": return true
         case "call-id": return true
         case "accept": return true
@@ -94,6 +97,52 @@ describe( "subscription.spec.js", function() {
       em: { emit: () => {} },
       ...extra
     }
+  }
+
+  /* like drachtio-srf's Dialog: destroy( cb ) calls back, destroy() returns a promise */
+  function newdialog() {
+    const dialog = {
+      connected: true,
+      destroyed: false,
+      failure: undefined,
+      handlers: {},
+      requests: [],
+      on: ( event, fn ) => { dialog.handlers[ event ] = fn },
+      /* the requests we send in the dialog, each answered 200 */
+      request: async ( opts ) => {
+        dialog.requests.push( opts )
+        return { msg: { status: 200 } }
+      },
+      destroy: ( cb ) => {
+        dialog.destroyed = true
+        dialog.connected = false
+        if( cb ) {
+          cb( dialog.failure )
+          return dialog
+        }
+        return dialog.failure ? Promise.reject( dialog.failure ) : Promise.resolve()
+      }
+    }
+    return dialog
+  }
+
+  /**
+   * A phone's subscription, challenged, answered and in its dialog.
+   * @param { object } [ extra ] - added to the options
+   */
+  async function subscribed( extra = {} ) {
+    const dialog = newdialog()
+    const state = { from: uri }
+    const req = newreq( state )
+    let res = newres()
+    const oursub = subscription.create( req, res, newoptions( dialog, extra ) )
+    expect( res.sent[ 0 ].code ).to.equal( 401 )
+
+    state.authorization = signed( oursub._auth, "00000001" )
+    res = newres()
+    expect( await oursub._update( req, res ) ).to.be.true
+    expect( dialog.handlers.subscribe ).to.be.a( "function" )
+    return { oursub, dialog }
   }
 
   it( "create - expires in contact", async function() {
@@ -714,7 +763,7 @@ opaque="${a._opaque}"`
       res = newres()
       handlers.subscribe( newreq( refresh ), res )
 
-      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "90" } } } ] )
       expect( oursub._timers.subauth ).to.be.undefined
       expect( dialogdestroyed ).to.be.false
       expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
@@ -794,46 +843,6 @@ opaque="${a._opaque}"`
       end it with 403. babble-sip sets proxy false, so 401.
     */
 
-    /* like drachtio-srf's Dialog: destroy( cb ) calls back, destroy() returns a promise */
-    function newdialog() {
-      const dialog = {
-        connected: true,
-        destroyed: false,
-        failure: undefined,
-        handlers: {},
-        on: ( event, fn ) => { dialog.handlers[ event ] = fn },
-        destroy: ( cb ) => {
-          dialog.destroyed = true
-          dialog.connected = false
-          if( cb ) {
-            cb( dialog.failure )
-            return dialog
-          }
-          return dialog.failure ? Promise.reject( dialog.failure ) : Promise.resolve()
-        }
-      }
-      return dialog
-    }
-
-    /**
-     * A phone's subscription, challenged, answered and in its dialog.
-     * @param { object } [ extra ] - added to the options
-     */
-    async function subscribed( extra = {} ) {
-      const dialog = newdialog()
-      const state = { from: uri }
-      const req = newreq( state )
-      let res = newres()
-      const oursub = subscription.create( req, res, newoptions( dialog, extra ) )
-      expect( res.sent[ 0 ].code ).to.equal( 401 )
-
-      state.authorization = signed( oursub._auth, "00000001" )
-      res = newres()
-      expect( await oursub._update( req, res ) ).to.be.true
-      expect( dialog.handlers.subscribe ).to.be.a( "function" )
-      return { oursub, dialog }
-    }
-
     /**
      * Expect one 401 that carries the subscription's nonce now.
      * @param { object } res
@@ -894,7 +903,7 @@ opaque="${a._opaque}"`
       res = newres()
       dialog.handlers.subscribe( newreq( refresh ), res )
 
-      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "90" } } } ] )
       expect( oursub._timers.subauth ).to.be.undefined
       expect( dialog.destroyed ).to.be.false
       expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
@@ -923,7 +932,7 @@ opaque="${a._opaque}"`
       const res = newres()
       dialog.handlers.subscribe( newreq( { from: uri, authorization: signed( regauth, "00000001" ) } ), res )
 
-      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "90" } } } ] )
       expect( oursub._auth ).to.equal( regauth )
       expect( dialog.destroyed ).to.be.false
     } )
@@ -982,6 +991,190 @@ opaque="${a._opaque}"`
       expect( dialog.destroyed ).to.be.true
       expect( failures.unhandled ).to.be.empty
       expect( failures.logged ).to.deep.equal( [ [ "Failed to end SUBSCRIBE dialog", dialog.failure ] ] )
+    } )
+  } )
+
+  describe( "the Expires a SUBSCRIBE is granted (SIP-327)", function() {
+
+    /*
+      The 2xx to a SUBSCRIBE, first or refresh, carries the Expires granted,
+      at most 3600 s (RFC 6665 3.1.1). The subscription ends that long after
+      the last SUBSCRIBE granted one, and our NOTIFYs say so. A refresh
+      refused for its Expires leaves the subscription as it was (RFC 6665
+      4.1.2.2).
+    */
+
+    /**
+     * Hold, until restore(), the timers set with setTimeout: none fires unless
+     * the spec fires it. mocha keeps its own setTimeout.
+     */
+    function holdtimers() {
+      const held = new Set()
+      const settimeout = global.setTimeout
+      const cleartimeout = global.clearTimeout
+      global.setTimeout = ( fn, ms ) => {
+        const timer = { fn, ms }
+        held.add( timer )
+        return timer
+      }
+      global.clearTimeout = ( timer ) => { held.delete( timer ) }
+
+      return {
+        held,
+        /* the timers set to fire after s seconds */
+        after: ( s ) => [ ...held ].filter( ( timer ) => s * 1000 === timer.ms ),
+        fire: ( timer ) => {
+          held.delete( timer )
+          timer.fn()
+        },
+        restore: () => {
+          global.setTimeout = settimeout
+          global.clearTimeout = cleartimeout
+        }
+      }
+    }
+
+    let timers
+    beforeEach( () => {
+      timers = holdtimers()
+    } )
+    afterEach( () => {
+      timers.restore()
+    } )
+
+    /**
+     * A refresh in the dialog, with credentials that answer our challenge.
+     * @param { object } oursub
+     * @param { object } dialog
+     * @param { string | null } expires - the Expires header, null for none
+     * @returns { object } - the res it was sent
+     */
+    function refresh( oursub, dialog, expires ) {
+      const res = newres()
+      dialog.handlers.subscribe( newreq( { from: uri, authorization: signed( oursub._auth, "00000002" ), expires } ), res )
+      return res
+    }
+
+    /**
+     * A first SUBSCRIBE, challenged and answered, with createUAS sending the
+     * 2xx as drachtio-srf's does: with the headers we give it.
+     * @param { string } expires - the Expires header
+     * @returns { Promise< object > } - the subscription, the res the answer was sent, and what was emitted
+     */
+    async function firstsubscribe( expires ) {
+      const dialog = newdialog()
+      const emitted = []
+      const options = newoptions( dialog, {
+        srf: {
+          createUAS: async ( req, res, opts ) => {
+            res.send( 202, { headers: opts.headers } )
+            return dialog
+          }
+        },
+        em: { emit: ( event, info ) => emitted.push( info ) }
+      } )
+
+      const state = { from: uri, expires }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), options )
+
+      state.authorization = signed( oursub._auth, "00000001" )
+      const res = newres()
+      expect( await oursub._update( req, res ) ).to.be.true
+      return { oursub, res, emitted }
+    }
+
+    it( "a refresh restarts the expiry timer, its 202 carries Expires, and our NOTIFYs follow it", async function() {
+      const { oursub, dialog } = await subscribed()
+      const [ first ] = timers.after( 90 )
+      expect( first ).to.not.be.undefined
+
+      const res = refresh( oursub, dialog, "120" )
+
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "120" } } } ] )
+      /* the first SUBSCRIBE's Expires no longer ends it */
+      expect( timers.held.has( first ) ).to.be.false
+      expect( timers.held.size ).to.equal( 1 )
+      expect( timers.after( 120 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 120 )
+      expect( dialog.destroyed ).to.be.false
+
+      await oursub.notifyvoicemail( { new: 1, old: 0, newurgent: 0, oldurgent: 0, entity: "bob@biloxi.com", reason: "change" } )
+      expect( dialog.requests ).to.have.lengthOf( 1 )
+      expect( dialog.requests[ 0 ].headers[ "Subscription-State" ] ).to.equal( "active;expires=120" )
+
+      /* and it ends when the refresh's Expires runs out */
+      timers.fire( timers.after( 120 )[ 0 ] )
+      expect( dialog.destroyed ).to.be.true
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+
+    it( "a refresh asking for over 3600 s is granted 3600", async function() {
+      const { oursub, dialog } = await subscribed()
+
+      const res = refresh( oursub, dialog, "7200" )
+
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "3600" } } } ] )
+      expect( timers.held.size ).to.equal( 1 )
+      expect( timers.after( 3600 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 3600 )
+    } )
+
+    it( "a refresh under 90 s gets 423 with Min-Expires, and the subscription is left as it was", async function() {
+      const { oursub, dialog } = await subscribed()
+      const [ first ] = timers.after( 90 )
+
+      const res = refresh( oursub, dialog, "30" )
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 423,
+        msg: "Interval Too Brief",
+        opts: { headers: { "Min-Expires": "90" } }
+      } ] )
+      expect( timers.held.has( first ) ).to.be.true
+      expect( timers.held.size ).to.equal( 1 )
+      expect( oursub.expires ).to.equal( 90 )
+      expect( dialog.destroyed ).to.be.false
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "a refresh with no Expires gets 400, and the subscription is left as it was", async function() {
+      const { oursub, dialog } = await subscribed()
+      const [ first ] = timers.after( 90 )
+
+      const res = refresh( oursub, dialog, null )
+
+      expect( res.sent ).to.deep.equal( [ { code: 400, msg: "Bad Expires" } ] )
+      expect( timers.held.has( first ) ).to.be.true
+      expect( timers.held.size ).to.equal( 1 )
+      expect( dialog.destroyed ).to.be.false
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "a first SUBSCRIBE gets one 2xx, which carries the Expires granted", async function() {
+      const { oursub, res, emitted } = await firstsubscribe( "90" )
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "90" } }
+      } ] )
+      expect( timers.after( 90 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 90 )
+      expect( emitted ).to.have.lengthOf( 1 )
+      expect( emitted[ 0 ].expires ).to.equal( 90 )
+    } )
+
+    it( "a first SUBSCRIBE asking for over 3600 s gets one 2xx, and is granted 3600 and timed for it", async function() {
+      const { oursub, res, emitted } = await firstsubscribe( "7200" )
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "3600" } }
+      } ] )
+      expect( timers.held.size ).to.equal( 1 )
+      expect( timers.after( 3600 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 3600 )
+      expect( emitted[ 0 ].expires ).to.equal( 3600 )
     } )
   } )
 } )
