@@ -1,8 +1,10 @@
 
 
 const expect = require( "chai" ).expect
+const EventEmitter = require( "events" )
 const sipauth = require( "@babblevoice/babble-drachtio-auth" )
 const subscription = require( "../../lib/uassubscription.js" )
+const uassubscribe = require( "../../lib/uassubscribe.js" )
 const store = require( "../../lib/uasstore.js" )
 
 describe( "subscription.spec.js", function() {
@@ -24,16 +26,19 @@ describe( "subscription.spec.js", function() {
       get finalResponseSent() {
         return this.sent.some( ( s ) => 200 <= s.code )
       },
-      send( code, msg ) {
-        this.sent.push( { code, msg } )
+      /* opts, such as headers after a reason phrase, kept only when given */
+      send( code, msg, opts ) {
+        this.sent.push( undefined === opts ? { code, msg } : { code, msg, opts } )
       }
     }
   }
 
   /**
-   * @param { object } state - from: the From URI; authorization: the header, if any
+   * @param { object } state - from: the From URI; authorization: the header,
+   * if any; expires: the Expires header, "90" if not given, null for none
    */
   function newreq( state ) {
+    const expires = undefined === state.expires ? "90" : state.expires
     return {
       uri: state.requri || uri,
       msg: { uri: state.requri || uri, method: "SUBSCRIBE" },
@@ -47,7 +52,7 @@ describe( "subscription.spec.js", function() {
       },
       get: ( hdr ) => {
         switch( hdr.toLowerCase() ) {
-        case "expires": return "90"
+        case "expires": return expires ?? undefined
         case "authorization": return state.authorization
         case "accept": return "application/simple-message-summary"
         case "contact": return ""
@@ -57,7 +62,7 @@ describe( "subscription.spec.js", function() {
       has: ( hdr ) => {
         switch( hdr.toLowerCase() ) {
         case "authorization": return !!state.authorization
-        case "expires": return true
+        case "expires": return null !== expires
         case "contact": return true
         case "call-id": return true
         case "accept": return true
@@ -94,6 +99,76 @@ describe( "subscription.spec.js", function() {
       em: { emit: () => {} },
       ...extra
     }
+  }
+
+  /* like drachtio-srf's Dialog: destroy( cb ) calls back, destroy() returns a promise */
+  function newdialog() {
+    const dialog = {
+      connected: true,
+      destroyed: false,
+      failure: undefined,
+      handlers: {},
+      requests: [],
+      on: ( event, fn ) => { dialog.handlers[ event ] = fn },
+      /* the requests we send in the dialog, each answered 200 */
+      request: async ( opts ) => {
+        dialog.requests.push( opts )
+        return { msg: { status: 200 } }
+      },
+      destroy: ( cb ) => {
+        dialog.destroyed = true
+        dialog.connected = false
+        if( cb ) {
+          cb( dialog.failure )
+          return dialog
+        }
+        return dialog.failure ? Promise.reject( dialog.failure ) : Promise.resolve()
+      }
+    }
+    return dialog
+  }
+
+  /**
+   * Collect, until stop(), the promises nobody catches and what is logged
+   * with console.error.
+   */
+  function watchfailures() {
+    const unhandled = []
+    const logged = []
+    const onunhandled = ( reason ) => unhandled.push( reason )
+    const consoleerror = console.error
+    process.on( "unhandledRejection", onunhandled )
+    console.error = ( ...args ) => logged.push( args )
+
+    return {
+      unhandled,
+      logged,
+      /* a promise nobody catches is reported once the microtasks have run */
+      stop: async () => {
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        console.error = consoleerror
+        process.off( "unhandledRejection", onunhandled )
+      }
+    }
+  }
+
+  /**
+   * A phone's subscription, challenged, answered and in its dialog.
+   * @param { object } [ extra ] - added to the options
+   */
+  async function subscribed( extra = {} ) {
+    const dialog = newdialog()
+    const state = { from: uri }
+    const req = newreq( state )
+    let res = newres()
+    const oursub = subscription.create( req, res, newoptions( dialog, extra ) )
+    expect( res.sent[ 0 ].code ).to.equal( 401 )
+
+    state.authorization = signed( oursub._auth, "00000001" )
+    res = newres()
+    expect( await oursub._update( req, res ) ).to.be.true
+    expect( dialog.handlers.subscribe ).to.be.a( "function" )
+    return { oursub, dialog }
   }
 
   it( "create - expires in contact", async function() {
@@ -714,7 +789,7 @@ opaque="${a._opaque}"`
       res = newres()
       handlers.subscribe( newreq( refresh ), res )
 
-      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "90" } } } ] )
       expect( oursub._timers.subauth ).to.be.undefined
       expect( dialogdestroyed ).to.be.false
       expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
@@ -794,46 +869,6 @@ opaque="${a._opaque}"`
       end it with 403. babble-sip sets proxy false, so 401.
     */
 
-    /* like drachtio-srf's Dialog: destroy( cb ) calls back, destroy() returns a promise */
-    function newdialog() {
-      const dialog = {
-        connected: true,
-        destroyed: false,
-        failure: undefined,
-        handlers: {},
-        on: ( event, fn ) => { dialog.handlers[ event ] = fn },
-        destroy: ( cb ) => {
-          dialog.destroyed = true
-          dialog.connected = false
-          if( cb ) {
-            cb( dialog.failure )
-            return dialog
-          }
-          return dialog.failure ? Promise.reject( dialog.failure ) : Promise.resolve()
-        }
-      }
-      return dialog
-    }
-
-    /**
-     * A phone's subscription, challenged, answered and in its dialog.
-     * @param { object } [ extra ] - added to the options
-     */
-    async function subscribed( extra = {} ) {
-      const dialog = newdialog()
-      const state = { from: uri }
-      const req = newreq( state )
-      let res = newres()
-      const oursub = subscription.create( req, res, newoptions( dialog, extra ) )
-      expect( res.sent[ 0 ].code ).to.equal( 401 )
-
-      state.authorization = signed( oursub._auth, "00000001" )
-      res = newres()
-      expect( await oursub._update( req, res ) ).to.be.true
-      expect( dialog.handlers.subscribe ).to.be.a( "function" )
-      return { oursub, dialog }
-    }
-
     /**
      * Expect one 401 that carries the subscription's nonce now.
      * @param { object } res
@@ -844,30 +879,6 @@ opaque="${a._opaque}"`
       expect( res.sent[ 0 ].code ).to.equal( 401 )
       expect( res.sent[ 0 ].msg.headers[ "WWW-Authenticate" ] ).to.include( `nonce="${oursub._auth._nonce}"` )
       expect( oursub._timers.subauth ).to.not.be.undefined
-    }
-
-    /**
-     * Collect, until stop(), the promises nobody catches and what is logged
-     * with console.error.
-     */
-    function watchfailures() {
-      const unhandled = []
-      const logged = []
-      const onunhandled = ( reason ) => unhandled.push( reason )
-      const consoleerror = console.error
-      process.on( "unhandledRejection", onunhandled )
-      console.error = ( ...args ) => logged.push( args )
-
-      return {
-        unhandled,
-        logged,
-        /* a promise nobody catches is reported once the microtasks have run */
-        stop: async () => {
-          await new Promise( ( resolve ) => setImmediate( resolve ) )
-          console.error = consoleerror
-          process.off( "unhandledRejection", onunhandled )
-        }
-      }
     }
 
     /* clear the timers of any subscription a spec leaves */
@@ -894,7 +905,7 @@ opaque="${a._opaque}"`
       res = newres()
       dialog.handlers.subscribe( newreq( refresh ), res )
 
-      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "90" } } } ] )
       expect( oursub._timers.subauth ).to.be.undefined
       expect( dialog.destroyed ).to.be.false
       expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
@@ -923,7 +934,7 @@ opaque="${a._opaque}"`
       const res = newres()
       dialog.handlers.subscribe( newreq( { from: uri, authorization: signed( regauth, "00000001" ) } ), res )
 
-      expect( res.sent ).to.deep.equal( [ { code: 202, msg: undefined } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "90" } } } ] )
       expect( oursub._auth ).to.equal( regauth )
       expect( dialog.destroyed ).to.be.false
     } )
@@ -968,6 +979,64 @@ opaque="${a._opaque}"`
       expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
     } )
 
+    it( "a SUBSCRIBE resent after a 423 with the old nonce is a new subscription, challenged with a new nonce, then kept", async function() {
+      /* Zoiper and Yealink phones do this. Their answer to our challenge asks
+        for under 90 s, and the 423 ends the subscription. They send the
+        SUBSCRIBE again on the same Call-ID, with a longer Expires and the
+        nonce they had, counting nc on. That nonce went with the subscription. */
+      const dialog = newdialog()
+      const options = newoptions( dialog, {
+        srf: {
+          createUAS: async ( req, res, opts ) => {
+            res.send( 202, { headers: opts.headers } )
+            return dialog
+          }
+        },
+        em: new EventEmitter(),
+        registrar: { getauth: () => undefined }
+      } )
+      const onsubscribe = uassubscribe.use( options )
+      const fqcallid = subscription.getfqcallid( newreq( { from: uri } ) )
+
+      /* through the SUBSCRIBE handler, as drachtio sends them */
+      const send = async ( state ) => {
+        const req = newreq( state )
+        req.method = "SUBSCRIBE"
+        const res = newres()
+        onsubscribe( req, res, () => { throw new Error( "not a SUBSCRIBE" ) } )
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        return res
+      }
+
+      let res = await send( { from: uri, expires: "60" } )
+      const first = store.get( fqcallid )
+      expectchallenged( res, first )
+
+      res = await send( { from: uri, expires: "60", authorization: signed( first._auth, "00000001" ) } )
+      expect( res.sent ).to.deep.equal( [ {
+        code: 423,
+        msg: "Interval Too Brief",
+        opts: { headers: { "Min-Expires": "90" } }
+      } ] )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+
+      /* the resend: right for the old nonce, so on main it got 403 */
+      res = await send( { from: uri, expires: "90", authorization: signed( first._auth, "00000002" ) } )
+      const second = store.get( fqcallid )
+      expect( second ).to.not.equal( first )
+      expectchallenged( res, second )
+      expect( second._auth._nonce ).to.not.equal( first._auth._nonce )
+
+      res = await send( { from: uri, expires: "90", authorization: signed( second._auth, "00000001" ) } )
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "90" } }
+      } ] )
+      expect( second._timers.subauth ).to.be.undefined
+      expect( dialog.handlers.subscribe ).to.be.a( "function" )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
     it( "ending the dialog leaves no promise unhandled, and logs a failure", async function() {
       const { oursub, dialog } = await subscribed()
       dialog.failure = new Error( "no answer to the NOTIFY" )
@@ -982,6 +1051,348 @@ opaque="${a._opaque}"`
       expect( dialog.destroyed ).to.be.true
       expect( failures.unhandled ).to.be.empty
       expect( failures.logged ).to.deep.equal( [ [ "Failed to end SUBSCRIBE dialog", dialog.failure ] ] )
+    } )
+  } )
+
+  describe( "the Expires a SUBSCRIBE is granted (SIP-327)", function() {
+
+    /*
+      The 2xx to a SUBSCRIBE, first or refresh, carries the Expires granted,
+      at most 3600 s (RFC 6665 3.1.1). The subscription ends that long after
+      the last SUBSCRIBE granted one, and our NOTIFYs say so. A refresh
+      refused for its Expires leaves the subscription as it was (RFC 6665
+      4.1.2.2).
+    */
+
+    /**
+     * Hold, until restore(), the timers set with setTimeout: none fires unless
+     * the spec fires it. mocha keeps its own setTimeout.
+     */
+    function holdtimers() {
+      const held = new Set()
+      const settimeout = global.setTimeout
+      const cleartimeout = global.clearTimeout
+      global.setTimeout = ( fn, ms ) => {
+        const timer = { fn, ms }
+        held.add( timer )
+        return timer
+      }
+      global.clearTimeout = ( timer ) => { held.delete( timer ) }
+
+      return {
+        held,
+        /* the timers set to fire after s seconds */
+        after: ( s ) => [ ...held ].filter( ( timer ) => s * 1000 === timer.ms ),
+        fire: ( timer ) => {
+          held.delete( timer )
+          timer.fn()
+        },
+        restore: () => {
+          global.setTimeout = settimeout
+          global.clearTimeout = cleartimeout
+        }
+      }
+    }
+
+    let timers
+    beforeEach( () => {
+      timers = holdtimers()
+    } )
+    afterEach( () => {
+      timers.restore()
+    } )
+
+    /**
+     * A refresh in the dialog, with credentials that answer our challenge.
+     * @param { object } oursub
+     * @param { object } dialog
+     * @param { string | null } expires - the Expires header, null for none
+     * @returns { object } - the res it was sent
+     */
+    function refresh( oursub, dialog, expires ) {
+      const res = newres()
+      dialog.handlers.subscribe( newreq( { from: uri, authorization: signed( oursub._auth, "00000002" ), expires } ), res )
+      return res
+    }
+
+    /**
+     * A first SUBSCRIBE, challenged and answered, with createUAS sending the
+     * 2xx as drachtio-srf's does: with the headers we give it.
+     * @param { string } expires - the Expires header
+     * @returns { Promise< object > } - the subscription, the res the answer was sent, and what was emitted
+     */
+    async function firstsubscribe( expires ) {
+      const dialog = newdialog()
+      const emitted = []
+      const options = newoptions( dialog, {
+        srf: {
+          createUAS: async ( req, res, opts ) => {
+            res.send( 202, { headers: opts.headers } )
+            return dialog
+          }
+        },
+        em: { emit: ( event, info ) => emitted.push( info ) }
+      } )
+
+      const state = { from: uri, expires }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), options )
+
+      state.authorization = signed( oursub._auth, "00000001" )
+      const res = newres()
+      expect( await oursub._update( req, res ) ).to.be.true
+      return { oursub, res, emitted }
+    }
+
+    it( "a refresh restarts the expiry timer, its 202 carries Expires, and our NOTIFYs follow it", async function() {
+      const { oursub, dialog } = await subscribed()
+      const [ first ] = timers.after( 90 )
+      expect( first ).to.not.be.undefined
+
+      const res = refresh( oursub, dialog, "120" )
+
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "120" } } } ] )
+      /* the first SUBSCRIBE's Expires no longer ends it */
+      expect( timers.held.has( first ) ).to.be.false
+      expect( timers.held.size ).to.equal( 1 )
+      expect( timers.after( 120 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 120 )
+      expect( dialog.destroyed ).to.be.false
+
+      await oursub.notifyvoicemail( { new: 1, old: 0, newurgent: 0, oldurgent: 0, entity: "bob@biloxi.com", reason: "change" } )
+      expect( dialog.requests ).to.have.lengthOf( 1 )
+      expect( dialog.requests[ 0 ].headers[ "Subscription-State" ] ).to.equal( "active;expires=120" )
+
+      /* and it ends when the refresh's Expires runs out */
+      timers.fire( timers.after( 120 )[ 0 ] )
+      expect( dialog.destroyed ).to.be.true
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+
+    it( "a refresh asking for over 3600 s is granted 3600", async function() {
+      const { oursub, dialog } = await subscribed()
+
+      const res = refresh( oursub, dialog, "7200" )
+
+      expect( res.sent ).to.deep.equal( [ { code: 202, msg: { headers: { "Expires": "3600" } } } ] )
+      expect( timers.held.size ).to.equal( 1 )
+      expect( timers.after( 3600 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 3600 )
+    } )
+
+    it( "a refresh under 90 s gets 423 with Min-Expires, and the subscription is left as it was", async function() {
+      const { oursub, dialog } = await subscribed()
+      const [ first ] = timers.after( 90 )
+
+      const res = refresh( oursub, dialog, "30" )
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 423,
+        msg: "Interval Too Brief",
+        opts: { headers: { "Min-Expires": "90" } }
+      } ] )
+      expect( timers.held.has( first ) ).to.be.true
+      expect( timers.held.size ).to.equal( 1 )
+      expect( oursub.expires ).to.equal( 90 )
+      expect( dialog.destroyed ).to.be.false
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "a refresh with no Expires gets 400, and the subscription is left as it was", async function() {
+      const { oursub, dialog } = await subscribed()
+      const [ first ] = timers.after( 90 )
+
+      const res = refresh( oursub, dialog, null )
+
+      expect( res.sent ).to.deep.equal( [ { code: 400, msg: "Bad Expires" } ] )
+      expect( timers.held.has( first ) ).to.be.true
+      expect( timers.held.size ).to.equal( 1 )
+      expect( dialog.destroyed ).to.be.false
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "a first SUBSCRIBE gets one 2xx, which carries the Expires granted", async function() {
+      const { oursub, res, emitted } = await firstsubscribe( "90" )
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "90" } }
+      } ] )
+      expect( timers.after( 90 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 90 )
+      expect( emitted ).to.have.lengthOf( 1 )
+      expect( emitted[ 0 ].expires ).to.equal( 90 )
+    } )
+
+    it( "a first SUBSCRIBE asking for over 3600 s gets one 2xx, and is granted 3600 and timed for it", async function() {
+      const { oursub, res, emitted } = await firstsubscribe( "7200" )
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "3600" } }
+      } ] )
+      expect( timers.held.size ).to.equal( 1 )
+      expect( timers.after( 3600 ) ).to.have.lengthOf( 1 )
+      expect( oursub.expires ).to.equal( 3600 )
+      expect( emitted[ 0 ].expires ).to.equal( 3600 )
+    } )
+  } )
+
+  describe( "a first SUBSCRIBE that answers the registrar's challenge (SIP-340)", function() {
+
+    /*
+      Phones send their first SUBSCRIBE with the credentials of their last
+      REGISTER, for the registrar's nonce. Those that pass are taken as an
+      answer to our challenge would be: one 2xx, a dialog and an expiry
+      timer. Those that do not leave nothing in the store without a timer to
+      end it.
+    */
+
+    /* as the registrar's challenge to the phone's REGISTER left it */
+    function registrarauth() {
+      const regauth = sipauth.create()
+      regauth._realm = realm
+      return {
+        regauth,
+        registrar: {
+          getauth: ( req ) => regauth.equal( sipauth.parseauthheaders( req ) ) ? regauth : undefined
+        }
+      }
+    }
+
+    /**
+     * Options with createUAS sending the 2xx as drachtio-srf's does: with the
+     * headers we give it.
+     * @param { object } dialog
+     * @param { object } [ extra ] - added to the options
+     * @returns { object } - the options, and what was emitted
+     */
+    function sendingoptions( dialog, extra = {} ) {
+      const emitted = []
+      const options = newoptions( dialog, {
+        srf: {
+          createUAS: async ( req, res, opts ) => {
+            res.send( 202, { headers: opts.headers } )
+            return dialog
+          }
+        },
+        em: { emit: ( event, info ) => emitted.push( info ) },
+        ...extra
+      } )
+      return { options, emitted }
+    }
+
+    /* the user lookup and the dialog are made asynchronously */
+    const settle = () => new Promise( ( resolve ) => setImmediate( resolve ) )
+
+    /* clear the timers of any subscription a spec leaves */
+    afterEach( () => {
+      const subs = store.get( "bob@biloxi.com" )
+      if( subs ) subs.forEach( ( sub ) => sub.destroy() )
+    } )
+
+    it( "gets one 2xx, its dialog and an expiry timer", async function() {
+      const { regauth, registrar } = registrarauth()
+      const dialog = newdialog()
+      const { options, emitted } = sendingoptions( dialog, { registrar } )
+
+      const res = newres()
+      const oursub = subscription.create( newreq( { from: uri, authorization: signed( regauth, "00000001" ) } ), res, options )
+      await settle()
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "90" } }
+      } ] )
+      expect( oursub._auth ).to.equal( regauth )
+      expect( oursub._authed ).to.be.true
+      expect( dialog.handlers.subscribe ).to.be.a( "function" )
+      expect( oursub._timers.subauth ).to.be.undefined
+      expect( oursub._timers.subexpire ).to.not.be.undefined
+      expect( emitted ).to.have.lengthOf( 1 )
+      expect( emitted[ 0 ].entity ).to.equal( "bob@biloxi.com" )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "with a wrong password gets 403 and is not kept", async function() {
+      const { regauth, registrar } = registrarauth()
+      const dialog = newdialog()
+      const { options } = sendingoptions( dialog, { registrar } )
+
+      const res = newres()
+      subscription.create( newreq( { from: uri, authorization: answer( regauth, "00000001" ) } ), res, options )
+      await settle()
+
+      expect( res.sent ).to.have.lengthOf( 1 )
+      expect( res.sent[ 0 ].code ).to.equal( 403 )
+      expect( dialog.handlers.subscribe ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+
+    it( "gets 500 and is not kept when the user lookup fails", async function() {
+      const { regauth, registrar } = registrarauth()
+      const failure = new Error( "lookup failed" )
+      const { options } = sendingoptions( newdialog(), {
+        registrar,
+        userlookup: async () => { throw failure }
+      } )
+
+      const failures = watchfailures()
+      const res = newres()
+      try {
+        subscription.create( newreq( { from: uri, authorization: signed( regauth, "00000001" ) } ), res, options )
+        await settle()
+      } finally {
+        await failures.stop()
+      }
+
+      expect( res.sent ).to.deep.equal( [ { code: 500, msg: undefined } ] )
+      expect( failures.unhandled ).to.be.empty
+      expect( failures.logged ).to.deep.equal( [ [ "Failed to handle SUBSCRIBE", failure ] ] )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+  } )
+
+  describe( "a SUBSCRIBE refused for its credentials (SIP-343)", function() {
+
+    /* A user we cannot find and a wrong password get the same 403, so a
+      phone cannot learn from it which users exist. The log says which. */
+
+    /**
+     * A first SUBSCRIBE, challenged, then answered with credentials.
+     * @param { function } credentials - the Authorization header, from the auth that challenged
+     * @param { object } [ extra ] - added to the options
+     * @returns { Promise< object > } - the res the answer was sent, and what was logged
+     */
+    async function refused( credentials, extra ) {
+      const state = { from: uri }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), newoptions( newdialog(), extra ) )
+
+      state.authorization = credentials( oursub._auth )
+      const res = newres()
+      const failures = watchfailures()
+      try {
+        expect( await oursub._update( req, res ) ).to.be.false
+      } finally {
+        await failures.stop()
+      }
+
+      expect( failures.unhandled ).to.be.empty
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+      return { res, logged: failures.logged }
+    }
+
+    it( "a user we cannot find and a wrong password get the same 403, and the log tells them apart", async function() {
+      const nouser = await refused( ( auth ) => signed( auth, "00000001" ), { userlookup: async () => undefined } )
+      const wrongpassword = await refused( ( auth ) => answer( auth, "00000001" ) )
+
+      expect( nouser.res.sent ).to.deep.equal( [ { code: 403, msg: "Forbidden" } ] )
+      expect( wrongpassword.res.sent ).to.deep.equal( nouser.res.sent )
+      expect( nouser.logged ).to.deep.equal( [ [ "SUBSCRIBE from 10.0.0.6:5060 refused: no user bob@biloxi.com" ] ] )
+      expect( wrongpassword.logged ).to.deep.equal( [
+        [ "SUBSCRIBE from 10.0.0.6:5060 refused: wrong credentials for bob@biloxi.com" ]
+      ] )
     } )
   } )
 } )
