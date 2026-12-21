@@ -1,8 +1,10 @@
 
 
 const expect = require( "chai" ).expect
+const EventEmitter = require( "events" )
 const sipauth = require( "@babblevoice/babble-drachtio-auth" )
 const subscription = require( "../../lib/uassubscription.js" )
+const uassubscribe = require( "../../lib/uassubscribe.js" )
 const store = require( "../../lib/uasstore.js" )
 
 describe( "subscription.spec.js", function() {
@@ -974,6 +976,64 @@ opaque="${a._opaque}"`
       res = newres()
       expect( await oursub._update( req, res ) ).to.be.true
       expect( oursub._timers.subauth ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "a SUBSCRIBE resent after a 423 with the old nonce is a new subscription, challenged with a new nonce, then kept", async function() {
+      /* Zoiper and Yealink phones do this. Their answer to our challenge asks
+        for under 90 s, and the 423 ends the subscription. They send the
+        SUBSCRIBE again on the same Call-ID, with a longer Expires and the
+        nonce they had, counting nc on. That nonce went with the subscription. */
+      const dialog = newdialog()
+      const options = newoptions( dialog, {
+        srf: {
+          createUAS: async ( req, res, opts ) => {
+            res.send( 202, { headers: opts.headers } )
+            return dialog
+          }
+        },
+        em: new EventEmitter(),
+        registrar: { getauth: () => undefined }
+      } )
+      const onsubscribe = uassubscribe.use( options )
+      const fqcallid = subscription.getfqcallid( newreq( { from: uri } ) )
+
+      /* through the SUBSCRIBE handler, as drachtio sends them */
+      const send = async ( state ) => {
+        const req = newreq( state )
+        req.method = "SUBSCRIBE"
+        const res = newres()
+        onsubscribe( req, res, () => { throw new Error( "not a SUBSCRIBE" ) } )
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        return res
+      }
+
+      let res = await send( { from: uri, expires: "60" } )
+      const first = store.get( fqcallid )
+      expectchallenged( res, first )
+
+      res = await send( { from: uri, expires: "60", authorization: signed( first._auth, "00000001" ) } )
+      expect( res.sent ).to.deep.equal( [ {
+        code: 423,
+        msg: "Interval Too Brief",
+        opts: { headers: { "Min-Expires": "90" } }
+      } ] )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+
+      /* the resend: right for the old nonce, so on main it got 403 */
+      res = await send( { from: uri, expires: "90", authorization: signed( first._auth, "00000002" ) } )
+      const second = store.get( fqcallid )
+      expect( second ).to.not.equal( first )
+      expectchallenged( res, second )
+      expect( second._auth._nonce ).to.not.equal( first._auth._nonce )
+
+      res = await send( { from: uri, expires: "90", authorization: signed( second._auth, "00000001" ) } )
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "90" } }
+      } ] )
+      expect( second._timers.subauth ).to.be.undefined
+      expect( dialog.handlers.subscribe ).to.be.a( "function" )
       expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
     } )
 
