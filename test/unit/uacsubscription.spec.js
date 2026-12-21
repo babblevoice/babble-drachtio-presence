@@ -202,7 +202,7 @@ describe( "uacsubscription.js", function() {
         expect( regauth.checked ).to.equal( 1 )
         /* taken up only once credentials for it pass (SIP-341) */
         expect( sub._auth ).to.not.equal( regauth )
-        expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Bad auth stale" } ] )
+        expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Forbidden" } ] )
         expect( store.has( reg ) ).to.be.true
       } )
     } )

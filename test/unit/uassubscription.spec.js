@@ -1352,4 +1352,47 @@ opaque="${a._opaque}"`
       expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
     } )
   } )
+
+  describe( "a SUBSCRIBE refused for its credentials (SIP-343)", function() {
+
+    /* A user we cannot find and a wrong password get the same 403, so a
+      phone cannot learn from it which users exist. The log says which. */
+
+    /**
+     * A first SUBSCRIBE, challenged, then answered with credentials.
+     * @param { function } credentials - the Authorization header, from the auth that challenged
+     * @param { object } [ extra ] - added to the options
+     * @returns { Promise< object > } - the res the answer was sent, and what was logged
+     */
+    async function refused( credentials, extra ) {
+      const state = { from: uri }
+      const req = newreq( state )
+      const oursub = subscription.create( req, newres(), newoptions( newdialog(), extra ) )
+
+      state.authorization = credentials( oursub._auth )
+      const res = newres()
+      const failures = watchfailures()
+      try {
+        expect( await oursub._update( req, res ) ).to.be.false
+      } finally {
+        await failures.stop()
+      }
+
+      expect( failures.unhandled ).to.be.empty
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+      return { res, logged: failures.logged }
+    }
+
+    it( "a user we cannot find and a wrong password get the same 403, and the log tells them apart", async function() {
+      const nouser = await refused( ( auth ) => signed( auth, "00000001" ), { userlookup: async () => undefined } )
+      const wrongpassword = await refused( ( auth ) => answer( auth, "00000001" ) )
+
+      expect( nouser.res.sent ).to.deep.equal( [ { code: 403, msg: "Forbidden" } ] )
+      expect( wrongpassword.res.sent ).to.deep.equal( nouser.res.sent )
+      expect( nouser.logged ).to.deep.equal( [ [ "SUBSCRIBE from 10.0.0.6:5060 refused: no user bob@biloxi.com" ] ] )
+      expect( wrongpassword.logged ).to.deep.equal( [
+        [ "SUBSCRIBE from 10.0.0.6:5060 refused: wrong credentials for bob@biloxi.com" ]
+      ] )
+    } )
+  } )
 } )
