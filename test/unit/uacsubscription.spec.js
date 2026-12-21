@@ -199,8 +199,9 @@ describe( "uacsubscription.js", function() {
         const res = newres()
         await handlers.notify( notify( "sip:1000@biloxi.com", authorization ), res )
 
-        expect( sub._auth ).to.equal( regauth )
         expect( regauth.checked ).to.equal( 1 )
+        /* taken up only once credentials for it pass (SIP-341) */
+        expect( sub._auth ).to.not.equal( regauth )
         expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Bad auth stale" } ] )
         expect( store.has( reg ) ).to.be.true
       } )
@@ -361,6 +362,129 @@ describe( "uacsubscription.js", function() {
       expect( dialog.destroyed ).to.be.true
       expect( failures.unhandled ).to.be.empty
       expect( failures.logged ).to.deep.equal( [ [ "Failed to end SUBSCRIBE dialog", dialog.failure ] ] )
+    } )
+  } )
+
+  describe( "whose credentials a NOTIFY needs (SIP-341)", function() {
+
+    /*
+      The user is the one whose credentials the first NOTIFY to pass auth
+      gave. Until then a NOTIFY's credentials decide nothing; after it one
+      naming anyone else is refused before it is checked. Either way the
+      credentials of one user are never checked against a challenge the
+      registrar made to another, nor with another's password.
+    */
+
+    const passwords = { "1000": "zanzibar", "2000": "2000's password" }
+    const userlookup = async ( username, realm ) => ( { username, realm, secret: passwords[ username ] } )
+
+    /**
+     * Credentials for a NOTIFY, with the digest given as username and password
+     * would make it.
+     * @param { object } auth - whose challenge they answer
+     * @param { string } nc
+     * @param { string } username
+     * @param { string } password
+     */
+    function credentials( auth, nc, username, password ) {
+      const uri = "sip:1000@10.0.0.6:5060"
+      const digest = auth.calcauthhash( username, password, "biloxi.com", uri, "NOTIFY", "0a4f113b", nc )
+      return `Digest username="${username}", realm="biloxi.com", nonce="${auth._nonce}", uri="${uri}", ` +
+        `qop=auth, algorithm=MD5, nc=${nc}, cnonce="0a4f113b", response="${digest}", opaque="${auth._opaque}"`
+    }
+
+    /* the registrar's challenges to the REGISTERs of 1000 and 2000 */
+    function registrarauths() {
+      const regauths = {}
+      for( const username of [ "1000", "2000" ] ) {
+        regauths[ username ] = sipauth.create()
+        regauths[ username ]._realm = "biloxi.com"
+      }
+
+      /* as the registrar finds one: by the username, then the nonce */
+      const registrar = {
+        getauth: ( req ) => {
+          const authorization = sipauth.parseauthheaders( req )
+          const regauth = regauths[ authorization.username ]
+          if( regauth && regauth.equal( authorization ) ) return regauth
+        }
+      }
+      return { regauths, registrar }
+    }
+
+    /**
+     * The registrar's challenge, as far as checking credentials moves it on.
+     * @param { object } auth
+     */
+    const noncestate = ( auth ) => ( { nc: auth._nc, uses: auth._nonceuses, nonce: auth._nonce } )
+
+    it( "a first NOTIFY with wrong credentials does not decide whose a later one needs", async function() {
+      const { sub, handlers } = await subscribe( "biloxi.com", { userlookup } )
+
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com" ), res )
+      expectchallenged( res, sub )
+
+      /* someone else's username, and a password that is not theirs */
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", credentials( sub._auth, "00000001", "2000", "zanzibar" ) ), res )
+      expect( res.sent ).to.have.lengthOf( 1 )
+      expect( res.sent[ 0 ].code ).to.equal( 403 )
+
+      /* the phone's own answer to our challenge */
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", signed( sub._auth, "00000001" ) ), res )
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( sub._user.entity ).to.equal( "1000@biloxi.com" )
+    } )
+
+    it( "a later NOTIFY naming another user gets 403 Inconsistent, and that user's challenge from the registrar is not touched", async function() {
+      const { regauths, registrar } = registrarauths()
+      const { sub, reg, dialog, handlers } = await subscribe( "biloxi.com", { userlookup, registrar } )
+
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", signed( regauths[ "1000" ], "00000001" ) ), res )
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+
+      /* 2000's nonce, with a digest 1000's password makes */
+      const before = noncestate( regauths[ "2000" ] )
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", credentials( regauths[ "2000" ], "00000001", "2000", "zanzibar" ) ), res )
+
+      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Inconsistent" } ] )
+      expect( noncestate( regauths[ "2000" ] ) ).to.deep.equal( before )
+      expect( sub._auth ).to.equal( regauths[ "1000" ] )
+      expect( sub._user.entity ).to.equal( "1000@biloxi.com" )
+
+      /* the subscription carries on */
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", signed( regauths[ "1000" ], "00000002" ) ), res )
+      expect( res.sent ).to.deep.equal( [ { code: 200, msg: undefined } ] )
+      expect( store.has( reg ) ).to.be.true
+      expect( dialog.destroyed ).to.be.false
+    } )
+
+    it( "a challenge the registrar made to another user is not taken up by a NOTIFY that fails", async function() {
+      const { regauths, registrar } = registrarauths()
+      const { sub, handlers } = await subscribe( "biloxi.com", { userlookup, registrar } )
+      const ourauth = sub._auth
+
+      /* 2000's nonce and username, with the wrong password */
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", credentials( regauths[ "2000" ], "00000001", "2000", "zanzibar" ) ), res )
+      expect( res.sent ).to.have.lengthOf( 1 )
+      expect( res.sent[ 0 ].code ).to.equal( 403 )
+      expect( sub._auth ).to.equal( ourauth )
+
+      /* 2000's nonce, with 1000's username and password */
+      const before = noncestate( regauths[ "2000" ] )
+      res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com", credentials( regauths[ "2000" ], "00000002", "1000", "zanzibar" ) ), res )
+
+      expectchallenged( res, sub )
+      expect( sub._auth ).to.not.equal( regauths[ "2000" ] )
+      expect( noncestate( regauths[ "2000" ] ) ).to.deep.equal( before )
+      expect( sub._user ).to.be.undefined
     } )
   } )
 } )
