@@ -386,7 +386,10 @@ describe( "uacsubscription.js", function() {
 
       expect( dialog.destroyed ).to.be.true
       expect( failures.unhandled ).to.be.empty
-      expect( failures.logged ).to.deep.equal( [ [ "Failed to end SUBSCRIBE dialog", dialog.failure ] ] )
+      expect( failures.logged ).to.deep.equal( [
+        [ "NOTIFY from 10.0.0.6:5060 refused: no user 1000@biloxi.com" ],
+        [ "Failed to end SUBSCRIBE dialog", dialog.failure ]
+      ] )
     } )
   } )
 
@@ -546,9 +549,54 @@ describe( "uacsubscription.js", function() {
 
       const res = await challengeandanswer( sub, handlers )
 
-      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "User error" } ] )
+      expect( res.sent ).to.deep.equal( [ { code: 403, msg: "Forbidden" } ] )
       expect( store.has( reg ) ).to.be.false
       expect( dialog.destroyed ).to.be.true
+    } )
+  } )
+
+  describe( "a NOTIFY refused for its credentials (SIP-343)", function() {
+
+    /* A user we cannot find and a wrong password get the same 403, as they
+      do in uassubscription, so a phone cannot learn from it which users
+      exist. The log says which. */
+
+    /**
+     * The subscription's first NOTIFY, challenged, then answered with
+     * credentials.
+     * @param { function } credentials - the Proxy-Authorization header, from the auth that challenged
+     * @param { object } [ options ] - added to the subscription's options
+     * @returns { Promise< object > } - the res the answer was sent, and what was logged
+     */
+    async function refused( credentials, options ) {
+      const { sub, handlers } = await subscribe( "biloxi.com", options )
+
+      let res = newres()
+      await handlers.notify( notify( "sip:1000@biloxi.com" ), res )
+      expectchallenged( res, sub )
+
+      res = newres()
+      const failures = watchfailures()
+      try {
+        await handlers.notify( notify( "sip:1000@biloxi.com", credentials( sub._auth ) ), res )
+      } finally {
+        await failures.stop()
+      }
+
+      expect( failures.unhandled ).to.be.empty
+      return { res, logged: failures.logged }
+    }
+
+    it( "a user we cannot find and a wrong password get the same 403, and the log tells them apart", async function() {
+      const nouser = await refused( ( auth ) => signed( auth, "00000001" ), { userlookup: async () => undefined } )
+      const wrongpassword = await refused( ( auth ) => signed( auth, "00000001" ).replace( /response="\w+"/, "response=\"00\"" ) )
+
+      expect( nouser.res.sent ).to.deep.equal( [ { code: 403, msg: "Forbidden" } ] )
+      expect( wrongpassword.res.sent ).to.deep.equal( nouser.res.sent )
+      expect( nouser.logged ).to.deep.equal( [ [ "NOTIFY from 10.0.0.6:5060 refused: no user 1000@biloxi.com" ] ] )
+      expect( wrongpassword.logged ).to.deep.equal( [
+        [ "NOTIFY from 10.0.0.6:5060 refused: wrong credentials for 1000@biloxi.com" ]
+      ] )
     } )
   } )
 
