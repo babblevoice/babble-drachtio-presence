@@ -129,6 +129,30 @@ describe( "subscription.spec.js", function() {
   }
 
   /**
+   * Collect, until stop(), the promises nobody catches and what is logged
+   * with console.error.
+   */
+  function watchfailures() {
+    const unhandled = []
+    const logged = []
+    const onunhandled = ( reason ) => unhandled.push( reason )
+    const consoleerror = console.error
+    process.on( "unhandledRejection", onunhandled )
+    console.error = ( ...args ) => logged.push( args )
+
+    return {
+      unhandled,
+      logged,
+      /* a promise nobody catches is reported once the microtasks have run */
+      stop: async () => {
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        console.error = consoleerror
+        process.off( "unhandledRejection", onunhandled )
+      }
+    }
+  }
+
+  /**
    * A phone's subscription, challenged, answered and in its dialog.
    * @param { object } [ extra ] - added to the options
    */
@@ -857,30 +881,6 @@ opaque="${a._opaque}"`
       expect( oursub._timers.subauth ).to.not.be.undefined
     }
 
-    /**
-     * Collect, until stop(), the promises nobody catches and what is logged
-     * with console.error.
-     */
-    function watchfailures() {
-      const unhandled = []
-      const logged = []
-      const onunhandled = ( reason ) => unhandled.push( reason )
-      const consoleerror = console.error
-      process.on( "unhandledRejection", onunhandled )
-      console.error = ( ...args ) => logged.push( args )
-
-      return {
-        unhandled,
-        logged,
-        /* a promise nobody catches is reported once the microtasks have run */
-        stop: async () => {
-          await new Promise( ( resolve ) => setImmediate( resolve ) )
-          console.error = consoleerror
-          process.off( "unhandledRejection", onunhandled )
-        }
-      }
-    }
-
     /* clear the timers of any subscription a spec leaves */
     afterEach( () => {
       const subs = store.get( "bob@biloxi.com" )
@@ -1235,6 +1235,121 @@ opaque="${a._opaque}"`
       expect( timers.after( 3600 ) ).to.have.lengthOf( 1 )
       expect( oursub.expires ).to.equal( 3600 )
       expect( emitted[ 0 ].expires ).to.equal( 3600 )
+    } )
+  } )
+
+  describe( "a first SUBSCRIBE that answers the registrar's challenge (SIP-340)", function() {
+
+    /*
+      Phones send their first SUBSCRIBE with the credentials of their last
+      REGISTER, for the registrar's nonce. Those that pass are taken as an
+      answer to our challenge would be: one 2xx, a dialog and an expiry
+      timer. Those that do not leave nothing in the store without a timer to
+      end it.
+    */
+
+    /* as the registrar's challenge to the phone's REGISTER left it */
+    function registrarauth() {
+      const regauth = sipauth.create()
+      regauth._realm = realm
+      return {
+        regauth,
+        registrar: {
+          getauth: ( req ) => regauth.equal( sipauth.parseauthheaders( req ) ) ? regauth : undefined
+        }
+      }
+    }
+
+    /**
+     * Options with createUAS sending the 2xx as drachtio-srf's does: with the
+     * headers we give it.
+     * @param { object } dialog
+     * @param { object } [ extra ] - added to the options
+     * @returns { object } - the options, and what was emitted
+     */
+    function sendingoptions( dialog, extra = {} ) {
+      const emitted = []
+      const options = newoptions( dialog, {
+        srf: {
+          createUAS: async ( req, res, opts ) => {
+            res.send( 202, { headers: opts.headers } )
+            return dialog
+          }
+        },
+        em: { emit: ( event, info ) => emitted.push( info ) },
+        ...extra
+      } )
+      return { options, emitted }
+    }
+
+    /* the user lookup and the dialog are made asynchronously */
+    const settle = () => new Promise( ( resolve ) => setImmediate( resolve ) )
+
+    /* clear the timers of any subscription a spec leaves */
+    afterEach( () => {
+      const subs = store.get( "bob@biloxi.com" )
+      if( subs ) subs.forEach( ( sub ) => sub.destroy() )
+    } )
+
+    it( "gets one 2xx, its dialog and an expiry timer", async function() {
+      const { regauth, registrar } = registrarauth()
+      const dialog = newdialog()
+      const { options, emitted } = sendingoptions( dialog, { registrar } )
+
+      const res = newres()
+      const oursub = subscription.create( newreq( { from: uri, authorization: signed( regauth, "00000001" ) } ), res, options )
+      await settle()
+
+      expect( res.sent ).to.deep.equal( [ {
+        code: 202,
+        msg: { headers: { "Accept": "application/simple-message-summary", "Expires": "90" } }
+      } ] )
+      expect( oursub._auth ).to.equal( regauth )
+      expect( oursub._authed ).to.be.true
+      expect( dialog.handlers.subscribe ).to.be.a( "function" )
+      expect( oursub._timers.subauth ).to.be.undefined
+      expect( oursub._timers.subexpire ).to.not.be.undefined
+      expect( emitted ).to.have.lengthOf( 1 )
+      expect( emitted[ 0 ].entity ).to.equal( "bob@biloxi.com" )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 1, bycallid: 1 } )
+    } )
+
+    it( "with a wrong password gets 403 and is not kept", async function() {
+      const { regauth, registrar } = registrarauth()
+      const dialog = newdialog()
+      const { options } = sendingoptions( dialog, { registrar } )
+
+      const res = newres()
+      subscription.create( newreq( { from: uri, authorization: answer( regauth, "00000001" ) } ), res, options )
+      await settle()
+
+      expect( res.sent ).to.have.lengthOf( 1 )
+      expect( res.sent[ 0 ].code ).to.equal( 403 )
+      expect( dialog.handlers.subscribe ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
+    } )
+
+    it( "gets 500 and is not kept when the user lookup fails", async function() {
+      const { regauth, registrar } = registrarauth()
+      const failure = new Error( "lookup failed" )
+      const { options } = sendingoptions( newdialog(), {
+        registrar,
+        userlookup: async () => { throw failure }
+      } )
+
+      const failures = watchfailures()
+      const res = newres()
+      try {
+        subscription.create( newreq( { from: uri, authorization: signed( regauth, "00000001" ) } ), res, options )
+        await settle()
+      } finally {
+        await failures.stop()
+      }
+
+      expect( res.sent ).to.deep.equal( [ { code: 500, msg: undefined } ] )
+      expect( failures.unhandled ).to.be.empty
+      expect( failures.logged ).to.deep.equal( [ [ "Failed to handle SUBSCRIBE", failure ] ] )
+      expect( store.stats() ).to.deep.equal( { bysubscribed: 0, bycallid: 0 } )
     } )
   } )
 } )
